@@ -1,5 +1,5 @@
 import { MODULE_ID, TEMPLATE, loc } from "./data.mjs";
-import { SOUND_RULES, cacheSoundMatches, parseSoundFlags, pickerPath, soundRules } from "./sound.mjs";
+import { SOUND_RULES, cacheSoundMatches, parseSoundFlags, pickerPath, soundRules, watchSoundRules } from "./sound.mjs";
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
 
@@ -60,10 +60,10 @@ class SoundSettings extends HandlebarsApplicationMixin(ApplicationV2) {
         return { expression, path, groups: parseSoundFlags(expression) };
       });
       const matchesByPath = new Map();
-      for (const rule of rules) {
-        if (!matchesByPath.has(rule.path)) matchesByPath.set(rule.path, await cacheSoundMatches(rule.path));
-        rule.matches = matchesByPath.get(rule.path);
-      }
+      await Promise.all(rules.map(async rule => {
+        if (!matchesByPath.has(rule.path)) matchesByPath.set(rule.path, cacheSoundMatches(rule.path));
+        rule.matches = await matchesByPath.get(rule.path);
+      }));
       await game.settings.set(MODULE_ID, SOUND_RULES, rules);
       await this.close();
     } catch (error) {
@@ -75,6 +75,7 @@ class SoundSettings extends HandlebarsApplicationMixin(ApplicationV2) {
 }
 
 export function registerSoundSettings() {
+  watchSoundRules();
   game.settings.register(MODULE_ID, SOUND_RULES, { scope: "world", config: false, type: Array, default: [] });
   game.settings.registerMenu(MODULE_ID, "configureSound", {
     name: "SBC.GlobalSFX",

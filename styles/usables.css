@@ -170,6 +170,13 @@
   display: grid;
   gap: 0.15rem;
   white-space: pre-wrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sbc-use-choices {
+  max-height: min(45vh, 28rem);
+  overflow-y: auto;
 }
 
 .sbc-use-choices label:has(input:disabled) {

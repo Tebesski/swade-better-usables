@@ -1,11 +1,12 @@
-import {t as sbsI18n} from "./i18n.mjs";
+import "./i18n.mjs";
+import { inheritLegacyEffectOptions } from "./legacy-effects.mjs";
 import {
   BEHAVIOURS, DIALOG_CLASSES, DURATION_UNITS, MODULE_ID, TEMPLATE, effectsAPI, flagPath, isCoating, loc, parseFlagGroups, resolveEffect,
   targetNumber, updateUsable, usableFlags, useBehaviours
 } from "./data.mjs";
 import { pickerPath, setSound } from "./sound.mjs";
 import { macroOptionResolver, resolveMacro } from "./macros.mjs";
-import { MANAGED, SHARED, rechargeUsable, sharedPool, useConfig } from "./pools.mjs";
+import { MANAGED, SHARED, rechargeUsable, sharedPool, useConfig, writePools } from "./pools.mjs";
 
 const openAccordions = new WeakMap();
 
@@ -16,7 +17,7 @@ function showError(error) {
 async function noteEditor(item, note) {
   const content = document.createElement("div");
   const editor = foundry.applications.elements.HTMLProseMirrorElement.create({
-    name: sbsI18n("swade-better-usables.UI.note_edb4656242"), value: note ?? "", height: 220, documentUUID: item.uuid
+    name: "note", value: note ?? "", height: 220, documentUUID: item.uuid
   });
   content.append(editor);
   return foundry.applications.api.DialogV2.prompt({
@@ -35,7 +36,7 @@ async function noteEditor(item, note) {
 async function addBehaviour(item, useId, open) {
   const content = document.createElement("div");
   const choices = document.createElement("select");
-  choices.name = sbsI18n("swade-better-usables.UI.behaviour_aafe609f4f");
+  choices.name = "behaviour";
   choices.setAttribute("aria-label", loc("SBC.AddBehaviour"));
   for (const [type, label] of Object.entries(BEHAVIOURS)) choices.add(new Option(loc(label), type));
   content.append(choices);
@@ -46,10 +47,13 @@ async function addBehaviour(item, useId, open) {
     rejectClose: false,
     ok: { label: loc("SBC.AddBehaviour"), callback: (_event, button) => button.form.elements.behaviour.value }
   });
-  if (!type || !item.system.charges.find(useId)) return;
-  const id = `b${foundry.utils.randomID()}`;
-  open.add(`${useId}:${id}`);
-  await updateUsable(item, { [`${flagPath}.uses.${useId}.${id}`]: { type } });
+  if (!type) return;
+  await writePools(item, () => {
+    if (!item.persisted || !item.isOwner || !item.system.charges.find(useId)) return;
+    const id = `b${foundry.utils.randomID()}`;
+    open.add(`${useId}:${id}`);
+    return updateUsable(item, { [`${flagPath}.uses.${useId}.${id}`]: { type } });
+  });
 }
 
 async function renderUse(item, charge, row, { open, macroOptions, linkedEffects, ...context }) {
@@ -61,16 +65,18 @@ async function renderUse(item, charge, row, { open, macroOptions, linkedEffects,
       isEffect: stored.type === "effect", isNote: stored.type === "note",
       isRequest: stored.type === "request", isRoll: stored.type === "roll", isMacro: stored.type === "macro"
     };
-    if (entry.isMacro) entry.macros = await macroOptions(entry.macroUuid);
+    if (entry.isMacro && entry.open) entry.macros = await macroOptions(entry.macroUuid);
     if (entry.isEffect) {
       const { effectUuid } = stored;
-      if (effectUuid && !linkedEffects.has(effectUuid)) {
+      const lookup = effectUuid && (entry.open || !stored.effectName);
+      if (lookup && !linkedEffects.has(effectUuid)) {
         linkedEffects.set(effectUuid, resolveEffect(effectUuid).catch(() => null));
       }
-      const effect = effectUuid ? await linkedEffects.get(effectUuid) : stored.effectSource?.[0];
+      const effect = lookup ? await linkedEffects.get(effectUuid) : stored.effectSource?.[0];
       entry.effectName = effect?.name ?? stored.effectName;
       entry.effectImg = effect?.img ?? stored.effectImg;
-      entry.missing = Boolean(stored.effectUuid && !effect);
+      entry.missing = Boolean(lookup && !effect);
+      entry.refreshLink = Boolean(effectUuid && !lookup);
     }
     if (stored.type === "note" && stored.note) {
       const content = document.createElement("template");
@@ -100,15 +106,44 @@ async function renderUse(item, charge, row, { open, macroOptions, linkedEffects,
   fields.insertAdjacentHTML("beforeend", html);
 }
 
-function bindEditor(app, html, open) {
+function bindEditor(app, html, open, macroOptions) {
   const item = app.document;
-  html.addEventListener("toggle", event => {
+  html.addEventListener("toggle", async event => {
     const accordion = event.target;
     if (!accordion.isConnected || !accordion.matches(".sbc-behaviour")) return;
     const row = accordion.closest("[data-charge-id]");
     const key = `${row.dataset.chargeId}:${accordion.dataset.sbcBehaviour}`;
-    if (accordion.open) open.add(key);
-    else open.delete(key);
+    if (!accordion.open) {
+      open.delete(key);
+      return;
+    }
+    open.add(key);
+    const link = accordion.querySelector("[data-sbc-refresh-link]");
+    if (link) {
+      link.removeAttribute("data-sbc-refresh-link");
+      try {
+        const effect = await resolveEffect(link.dataset.sbcEffectUuid);
+        if (!link.isConnected) return;
+        link.querySelector("img").src = effect.img;
+        link.querySelector("span").textContent = effect.name;
+      } catch {
+        if (link.isConnected) accordion.querySelector("[data-sbc-missing-effect]").hidden = false;
+      }
+    }
+    const select = accordion.querySelector("select[data-sbc-macro-pending]");
+    if (!select) return;
+    select.removeAttribute("data-sbc-macro-pending");
+    try {
+      const uuid = select.dataset.sbcMacroUuid;
+      const options = await macroOptions(uuid);
+      if (!select.isConnected) return;
+      for (const [value, label] of Object.entries(options)) select.add(new Option(label, value));
+      select.value = uuid;
+      select.disabled = !app.isEditable;
+    } catch (error) {
+      select.setAttribute("data-sbc-macro-pending", "");
+      showError(error);
+    }
   }, { capture: true });
   const getEntry = element => {
     const useId = element.closest("[data-charge-id]")?.dataset.chargeId;
@@ -116,10 +151,10 @@ function bindEditor(app, html, open) {
     const data = useBehaviours(item, useId)[id];
     return { useId, id, data, path: `${flagPath}.uses.${useId}.${id}` };
   };
-  const updateEntry = ({ useId, id, path }, changes) => {
-    if (!item.system.charges.find(useId) || !useBehaviours(item, useId)[id]) return;
+  const updateEntry = ({ useId, id, path }, changes) => writePools(item, () => {
+    if (!item.persisted || !item.isOwner || !item.system.charges.find(useId) || !useBehaviours(item, useId)[id]) return;
     return updateUsable(item, Object.fromEntries(Object.entries(changes).map(([key, value]) => [`${path}.${key}`, value])));
-  };
+  });
 
   html.addEventListener("click", async event => {
     const target = event.target.closest("[data-sbc-action]");
@@ -131,18 +166,24 @@ function bindEditor(app, html, open) {
     try {
       switch (action) {
         case "add-use": {
-          const charges = item.system.charges.charges;
-          await updateUsable(item, { "system.charges.charges": [...charges, {
-            id: foundry.utils.randomID(8), sort: charges.length, name: loc("SBC.Use"), rechargeType: "finite"
-          }] });
+          await writePools(item, () => {
+            if (!item.persisted) return;
+            const charges = item.system.charges.charges;
+            return updateUsable(item, { "system.charges.charges": [...charges, {
+              id: foundry.utils.randomID(8), sort: charges.length, name: loc("SBC.Use"), rechargeType: "finite"
+            }] });
+          });
           break;
         }
         case "add-behaviour":
           await addBehaviour(item, useId, open);
           break;
         case "remove-behaviour":
-          await updateUsable(item, { [`${flagPath}.uses.${useId}.-=${id}`]: null });
-          open.delete(`${useId}:${id}`);
+          await writePools(item, () => {
+            if (!item.persisted || !item.isOwner || !useBehaviours(item, useId)[id]) return;
+            open.delete(`${useId}:${id}`);
+            return updateUsable(item, { [`${flagPath}.uses.${useId}.-=${id}`]: null });
+          });
           break;
         case "open-effect":
           if (data?.effectUuid) {
@@ -151,7 +192,9 @@ function bindEditor(app, html, open) {
           }
           break;
         case "build-effect": {
-          const source = await effectsAPI().editEffectSource(data?.effectUuid ? null : data?.effectSource?.[0], item.name);
+          const inline = !data?.effectUuid && data?.effectSource?.[0];
+          const draft = inline ? inheritLegacyEffectOptions(foundry.utils.deepClone(inline), data) : null;
+          const source = await effectsAPI().editEffectSource(draft, item.name);
           if (source) await updateEntry(entry, { effectUuid: null, effectSource: [source], effectName: null, effectImg: null });
           break;
         }
@@ -221,20 +264,22 @@ function bindEditor(app, html, open) {
       if (!input.reportValidity()) return;
       try {
         const value = input.type === "checkbox" ? input.checked : input.type === "number" ? input.valueAsNumber : input.value;
-        if (useField) {
-          const useId = getEntry(input).useId;
-          await updateUsable(item, { [`${flagPath}.useConfig.${useId}.${useField}`]: value });
-        } else if (poolField === "shared") {
-          await updateUsable(item, { [`${flagPath}.shared`]: value });
-        } else {
+        const useId = useField && getEntry(input).useId;
+        await writePools(item, () => {
+          if (!item.persisted || !MANAGED(item)) return;
+          if (useField) {
+            if (!item.system.charges.find(useId)) return;
+            return updateUsable(item, { [`${flagPath}.useConfig.${useId}.${useField}`]: value });
+          }
+          if (poolField === "shared") return updateUsable(item, { [`${flagPath}.shared`]: value });
           const pool = sharedPool(item);
           if (!pool) return;
           const { id, name, sort, ...update } = pool;
           update[poolField] = value;
           if (poolField === "rechargeAmount" && value && !Roll.validate(value)) throw new Error(loc("SBC.InvalidFormula"));
           update.value = Math.min(update.max, update.value);
-          await updateUsable(item, { [`${flagPath}.sharedPool`]: update });
-        }
+          return updateUsable(item, { [`${flagPath}.sharedPool`]: update });
+        });
       } catch (error) {
         showError(error);
       }
@@ -309,7 +354,7 @@ async function renderConsumable(app, html, context) {
 
   const settings = document.createElement("div");
   settings.className = "sbc-settings";
-  for (const name of [sbsI18n("swade-better-usables.UI.messageOnUse_a76951f266"), sbsI18n("swade-better-usables.UI.destroyOnEmpty_1a18ed44a8"), "subtype"]) {
+  for (const name of ["messageOnUse", "destroyOnEmpty", "subtype"]) {
     const group = html.querySelector(`[data-tab="properties"] [name="system.${name}"]`)?.closest(".form-group");
     if (!group) continue;
     group.querySelector(".notes")?.remove();
@@ -320,7 +365,7 @@ async function renderConsumable(app, html, context) {
   if (subtype) {
     subtype.removeAttribute("name");
     subtype.setAttribute("data-sbc-subtype", "");
-    subtype.add(new Option(loc("SBC.Coating"), sbsI18n("swade-better-usables.UI.coating_51446de343")));
+    subtype.add(new Option(loc("SBC.Coating"), "coating"));
     if (isCoating(app.document)) {
       subtype.value = "coating";
       subtype.closest(".form-group").insertAdjacentHTML("afterend",
@@ -355,10 +400,11 @@ async function renderConsumable(app, html, context) {
 
   if (!openAccordions.has(app)) openAccordions.set(app, new Set());
   const open = openAccordions.get(app);
-  bindEditor(app, html, open);
+  const macroOptions = macroOptionResolver();
+  bindEditor(app, html, open, macroOptions);
   const rows = new Map(Array.from(tab.querySelectorAll(".charges-list > li"), row => [row.dataset.chargeId, row]));
   const useContext = {
-    open, macroOptions: macroOptionResolver(), linkedEffects: new Map(),
+    open, macroOptions, linkedEffects: new Map(),
     editable: app.isEditable, canBuild: Item.canUserCreate(game.user),
     canRequest: game.user.isGM, durationUnits: DURATION_UNITS
   };

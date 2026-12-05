@@ -8,7 +8,8 @@
           <div class="sbc-effect-drop" data-sbc-drop>
             {{#if effectName}}
               {{#if effectUuid}}
-                <button type="button" class="sbc-effect-link invisible" data-sbc-action="open-effect">
+                <button type="button" class="sbc-effect-link invisible" data-sbc-action="open-effect"
+                        data-sbc-effect-uuid="{{effectUuid}}" {{#if refreshLink}}data-sbc-refresh-link{{/if}}>
                   <img src="{{effectImg}}" alt="" width="24" height="24"><span>{{effectName}}</span>
                 </button>
               {{else}}
@@ -28,7 +29,7 @@
             <button type="button" data-sbc-action="build-effect" {{disabled (not @root.canBuild)}}>{{localize "SBC.BuildEffect"}}</button>
           {{/if}}
           </div>
-          {{#if missing}}<p class="notes">{{localize "SBC.MissingEffect"}}</p>{{/if}}
+          {{#if effectUuid}}<p class="notes" data-sbc-missing-effect {{#unless missing}}hidden{{/unless}}>{{localize "SBC.MissingEffect"}}</p>{{/if}}
           <label class="form-group">
             <span>{{localize "SBC.Duration"}}</span>
             <span class="form-fields">
@@ -55,8 +56,14 @@
           <label class="form-group" data-sbc-drop="macro">
             <span>{{localize "DOCUMENT.Macro"}}</span>
             <span class="form-fields">
-              <select data-sbc-field="macroUuid" {{disabled (not @root.editable)}}>
-                {{selectOptions macros selected=macroUuid blank=(localize "SBC.ChooseMacro")}}
+              <select data-sbc-field="macroUuid"
+                      {{#unless open}}data-sbc-macro-pending data-sbc-macro-uuid="{{macroUuid}}"{{/unless}}
+                      {{disabled (not (and open @root.editable))}}>
+                {{#if open}}
+                  {{selectOptions macros selected=macroUuid blank=(localize "SBC.ChooseMacro")}}
+                {{else}}
+                  <option value="">{{localize "SBC.ChooseMacro"}}</option>
+                {{/if}}
               </select>
             </span>
           </label>

@@ -1,6 +1,7 @@
-import {t as sbsI18n} from "./i18n.mjs";
+import "./i18n.mjs";
 import { DIALOG_CLASSES, EFFECT_TYPE, MODULE_ID, effectsAPI, loc, resolveEffect, useBehaviours } from "./data.mjs";
 import { describeUse, SHARED } from "./pools.mjs";
+import { inheritLegacyEffectOptions } from "./legacy-effects.mjs";
 
 const EFFECT_QUERY = `${MODULE_ID}.applyTargetEffects`;
 
@@ -28,7 +29,7 @@ export async function chooseActivation(item, { amount, useId, targets, items, co
   const choices = item.system.charges.charges.filter(use => !useId || use.id === useId)
     .map(use => describeUse(item, use, amount));
   const initial = choices.find(use => use.available);
-  if (!initial && choices.length <= 1) {
+  if (!initial) {
     ui.notifications.warn("SWADE.Consumable.NotEnoughCharges", { localize: true });
     return null;
   }
@@ -49,7 +50,7 @@ export async function chooseActivation(item, { amount, useId, targets, items, co
     for (const use of choices) {
       const row = document.createElement("label");
       const radio = document.createElement("input");
-      Object.assign(radio, { type: "radio", name: sbsI18n("swade-better-usables.UI.use_a3b142af6e"), value: use.id, disabled: !use.available });
+      Object.assign(radio, { type: "radio", name: "use", value: use.id, disabled: !use.available });
       radio.toggleAttribute("checked", use === initial);
       const details = document.createElement("span");
       const name = document.createElement("strong");
@@ -94,22 +95,27 @@ export function usableEffects(behaviours) {
   return behaviours.filter(entry => entry.type === "effect" && (entry.effectUuid || entry.effectSource?.length));
 }
 
-async function effectTemplate(item, behaviour, coating = false) {
+async function effectTemplate(item, behaviour, coating, linkedEffects) {
   const { effectUuid, effectSource, duration, units } = behaviour;
-  const linked = effectUuid ? await resolveEffect(effectUuid).catch(() => null) : null;
-  if (linked && duration == null && !coating) return linked;
+  if (effectUuid && !linkedEffects.has(effectUuid)) {
+    linkedEffects.set(effectUuid, resolveEffect(effectUuid).catch(() => null));
+  }
+  const linked = effectUuid ? await linkedEffects.get(effectUuid) : null;
+  const legacyOptions = behaviour.onset >= 1 || behaviour.visibility || behaviour.hideFromPlayers;
+  if (linked && duration == null && !coating && !legacyOptions) return linked;
   const effects = linked ? linked.effects.map(effect => effect.toObject()) : foundry.utils.deepClone(effectSource ?? []);
   for (const effect of effects) {
     if (duration != null) effect.duration = { value: duration, units: units ?? "rounds", expiry: null };
+    if (legacyOptions) inheritLegacyEffectOptions(effect, behaviour);
     if (coating) {
       effect.flags ??= {};
       effect.flags[MODULE_ID] = { ...effect.flags[MODULE_ID], coating: true };
     }
   }
-  return { type: EFFECT_TYPE, uuid: effectUuid ?? item.uuid, effects };
+  return { type: EFFECT_TYPE, uuid: effectUuid ?? item.uuid, name: linked?.name, img: linked?.img, effects };
 }
 
-export async function applyEffects(item, useId, behaviours, target, gm) {
+export async function applyEffects(item, useId, behaviours, target, gm, onError) {
   if (gm) {
     const approved = await gm.query(EFFECT_QUERY, { itemUuid: item.uuid, useId, targetUuid: target.uuid }, { timeout: 60000 });
     if (!approved) ui.notifications.warn(game.i18n.format("SBC.EffectsDeclined", { target: target.name }));
@@ -118,19 +124,29 @@ export async function applyEffects(item, useId, behaviours, target, gm) {
   const recipient = target?.documentName === "Item" ? target : target?.actor ?? item.actor;
   if (!recipient) throw new Error(loc("SBC.InvalidActingActor"));
   const coating = recipient.documentName === "Item";
+  const linkedEffects = new Map();
   for (const behaviour of behaviours) {
-    await effectsAPI().applyEffectTemplate(await effectTemplate(item, behaviour, coating), recipient);
+    try {
+      await effectsAPI().applyEffectTemplate(await effectTemplate(item, behaviour, coating, linkedEffects), recipient);
+    } catch (error) {
+      if (!onError) throw error;
+      onError(error);
+    }
   }
 }
 
 export function installRecipientEffects() {
   CONFIG.queries[EFFECT_QUERY] = async ({ itemUuid, useId, targetUuid }, { user, timeout }) => {
     if (!game.user.isGM) return false;
+    const expires = Date.now() + (timeout ?? 60000);
     const [item, token] = await Promise.all([foundry.utils.fromUuid(itemUuid), foundry.utils.fromUuid(targetUuid)]);
     if (item?.type !== "consumable" || !item.actor || !item.testUserPermission(user, "OWNER")
       || !item.system.charges.find(useId) || token?.documentName !== "Token" || !token.actor?.isOwner || token.hidden) return false;
-    const templates = await Promise.all(usableEffects(Object.values(useBehaviours(item, useId))).map(entry => effectTemplate(item, entry)));
-    if (!templates.length) return false;
+    const linkedEffects = new Map();
+    const templates = (await Promise.all(usableEffects(Object.values(useBehaviours(item, useId)))
+      .map(behaviour => effectTemplate(item, behaviour, false, linkedEffects))))
+      .filter(template => (template.effects.contents ?? template.effects).length);
+    if (!templates.length || Date.now() >= expires) return false;
     const content = document.createElement("div");
     const description = document.createElement("p");
     description.textContent = game.i18n.format("SBC.ApproveDescription", { user: user.name, item: item.name, target: token.name });
@@ -143,15 +159,19 @@ export function installRecipientEffects() {
       }
     }
     content.append(description, list);
-    const expires = Date.now() + (timeout ?? 60000);
+    let timer;
     const approved = await foundry.applications.api.DialogV2.confirm({
       classes: DIALOG_CLASSES,
       window: { title: loc("SBC.ApproveEffects") },
       content,
-      rejectClose: false
-    });
-    if (!approved || Date.now() >= expires || !token.parent.tokens.has(token.id)) return false;
-    for (const template of templates) await effectsAPI().applyEffectTemplate(template, token.actor);
+      rejectClose: false,
+      render: (_event, dialog) => {
+        timer ??= setTimeout(() => dialog.close().catch(console.error), Math.max(0, expires - Date.now()));
+      }
+    }).finally(() => clearTimeout(timer));
+    const recipient = game.scenes.get(token.parent.id)?.tokens.get(token.id);
+    if (!approved || Date.now() >= expires || recipient?.hidden || !recipient?.actor?.isOwner) return false;
+    for (const template of templates) await effectsAPI().applyEffectTemplate(template, recipient.actor);
     return true;
   };
 }

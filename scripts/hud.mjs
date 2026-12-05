@@ -1,4 +1,4 @@
-import {t as sbsI18n} from "./i18n.mjs";
+import "./i18n.mjs";
 import { DIALOG_CLASSES, MODULE_ID, loc } from "./data.mjs";
 import { MANAGED, describeUse, rechargeablePools, rechargeUsable } from "./pools.mjs";
 import { useSummary } from "./recipients.mjs";
@@ -10,7 +10,7 @@ async function pickRecharge(item) {
   if (pools.length === 1) return rechargeUsable(item, { id: pools[0].id });
   const content = document.createElement("div");
   const select = document.createElement("select");
-  select.name = sbsI18n("swade-better-usables.UI.pool_27cac55038");
+  select.name = "pool";
   select.setAttribute("aria-label", loc("SBC.RechargePool"));
   select.add(new Option(loc("SBC.RechargeAll"), ""));
   for (const pool of pools) select.add(new Option(`${pool.name} (${pool.value}/${pool.max})`, pool.id));
@@ -46,7 +46,7 @@ function rechargeControl(item) {
     } catch (error) {
       ui.notifications.error(error.message, { console: true });
     } finally {
-      button.disabled = disabled;
+      button.disabled = !item.isOwner || !rechargeablePools(item).length;
     }
   });
   return button;
@@ -54,7 +54,9 @@ function rechargeControl(item) {
 
 function getShortcutControls(item) {
   const uses = MANAGED(item) ? item.system.charges.charges.map(use => describeUse(item, use)) : [];
-  const canUse = uses.length ? uses.some(use => use.available) : (item.system.charges.default?.value ?? 0) >= 1;
+  const { quantity, charges } = item.system;
+  const canUse = MANAGED(item) ? uses.some(use => use.available)
+    : quantity > 0 && charges.default && (quantity - 1) * charges.default.max + charges.default.value >= 1;
   return {
     actions: [
       { key: "use", label: loc("SBC.Use"), icon: "fa-play", disabled: !item.isOwner || !canUse, execute: () => item.consume() },
@@ -73,7 +75,7 @@ export function installHud() {
   hud.inventoryItem = function (list, item) {
     const result = nativeInventory.call(this, list, item);
     if (item.type !== "consumable") return result;
-    const play = list.lastElementChild?.querySelector("[data-action=consume]");
+    const play = list.lastElementChild?.querySelector("[data-action=consume], [data-action=inventory-action]");
     if (!play) return result;
     play.after(rechargeControl(item));
     return result;

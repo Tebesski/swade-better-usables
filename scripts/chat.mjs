@@ -124,12 +124,13 @@ async function renderNotes(message, container, notes) {
   section.tabIndex = 0;
   container.append(section);
   const options = { secrets: false, relativeTo: message.speakerActor, rollData: message.getRollData(), embeds: false };
-  for (const note of notes) {
+  const entries = await Promise.all(notes.map(async note => {
     const entry = document.createElement("div");
     entry.className = "sbe-roll-note sbe-roll-note-body";
     entry.innerHTML = await foundry.applications.ux.TextEditor.implementation.enrichHTML(cleanNote(note), options);
-    section.append(entry);
-  }
+    return entry;
+  }));
+  section.append(...entries);
 }
 
 export function installChat() {

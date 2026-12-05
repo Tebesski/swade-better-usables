@@ -4,6 +4,18 @@ export const MANAGED = item => item.type === "consumable" && item.system.subtype
 export const SHARED = "shared";
 const finite = "finite";
 const recharging = new WeakSet();
+const poolWrites = new WeakMap();
+
+export async function writePools(item, operation) {
+  // Calculate changes after any pending write finishes, without holding the queue open for dialogs.
+  const pending = (poolWrites.get(item) ?? Promise.resolve()).catch(() => {}).then(operation);
+  poolWrites.set(item, pending);
+  try {
+    return await pending;
+  } finally {
+    if (poolWrites.get(item) === pending) poolWrites.delete(item);
+  }
+}
 
 export function sharedPool(item) {
   const { shared, sharedPool: saved } = usableFlags(item);
@@ -34,9 +46,10 @@ function activePools(item) {
 export function describeUse(item, use, amount) {
   const config = useConfig(item, use.id);
   const pool = usePool(item, use, config);
-  const cost = pool ? (amount ?? config.cost) : 0;
+  const cost = pool ? Number(amount ?? config.cost) : 0;
   return { ...config, id: use.id, name: use.name, pool, cost,
-    available: item.system.quantity > 0 && (!pool || pool.value >= cost) };
+    available: item.system.quantity > 0 && Number.isFinite(cost) && cost >= 0
+      && (!pool || Number.isFinite(Number(pool.value)) && pool.value >= cost) };
 }
 
 export function chargeUpdates(item, use, amount) {
@@ -83,16 +96,32 @@ function poolUpdates(item, pools) {
 }
 
 export function preserveSharedPool(item, changes) {
-  if (!MANAGED(item) || !changes.system?.charges?.charges || usableFlags(item).sharedPool) return;
-  const pool = item._source.system.charges.charges[0];
-  if (!pool) return;
-  const { value, max, rechargeAmount, rechargeType } = pool;
+  const charges = changes.system?.charges?.charges;
+  if (item.type !== "consumable" || !Array.isArray(charges)) return;
+  const flags = usableFlags(item);
+  const previous = item._source.system.charges.charges;
+  const ids = new Set(charges.map(charge => charge.id));
+  const removed = previous.filter(charge => !ids.has(charge.id));
+  const snapshot = MANAGED(item) && previous[0] && !flags.sharedPool;
+  if (!snapshot && !removed.some(({ id }) => flags.uses?.[id] || flags.useConfig?.[id])) return;
   changes.flags ??= {};
-  changes.flags[MODULE_ID] ??= foundry.utils.deepClone(usableFlags(item));
-  changes.flags[MODULE_ID].sharedPool ??= { value, max, rechargeAmount: rechargeAmount ?? "", rechargeType };
+  const update = changes.flags[MODULE_ID] ??= item.flags[MODULE_ID] ? {} : foundry.utils.deepClone(flags);
+  if (snapshot) {
+    const { value, max, rechargeAmount, rechargeType } = previous[0];
+    update.sharedPool ??= { value, max, rechargeAmount: rechargeAmount ?? "", rechargeType };
+  }
+  for (const { id } of removed) {
+    for (const key of ["uses", "useConfig"]) {
+      if (!flags[key]?.[id]) continue;
+      update[key] ??= {};
+      delete update[key][id];
+      update[key][`-=${id}`] = null;
+    }
+  }
 }
 
 export function rechargeablePools(item, { type, id } = {}) {
+  if (item.system._shouldDelete) return [];
   if (!MANAGED(item)) {
     return item.system.charges.charges.filter(pool => pool.rechargeType !== finite && pool.value < pool.max
       && (!type || pool.rechargeType === type) && (!id || pool.id === id));
@@ -108,7 +137,10 @@ export async function rechargeUsable(item, criteria) {
   recharging.add(item);
   try {
     if (!MANAGED(item)) {
-      for (const pool of pools) await item.rechargeCharge(item.system.charges.find(pool.id));
+      for (const pool of pools) {
+        const current = item.system.charges.find(pool.id);
+        if (current && current.rechargeType !== finite && current.value < current.max) await item.rechargeCharge(current);
+      }
       return;
     }
     const amounts = new Map();
@@ -117,6 +149,7 @@ export async function rechargeUsable(item, criteria) {
       if (pool.rechargeAmount) {
         const flavor = game.i18n.format("SWADE.RechargeRollFlavor", { name: foundry.utils.escapeHTML(pool.name) });
         const roll = await Roll.create(pool.rechargeAmount, {}, { flavor }).evaluate();
+        if (!Number.isFinite(roll.total)) throw new Error(loc("SBC.InvalidFormula"));
         amount = Math.max(0, roll.total);
         if (roll.dice.length) {
           const message = await roll.toMessage();
@@ -125,19 +158,22 @@ export async function rechargeUsable(item, criteria) {
       }
       amounts.set(pool.id, amount);
     }
-    const changed = [];
-    let restoresQuantity = false;
-    for (const pool of rechargeablePools(item, criteria)) {
-      if (!amounts.has(pool.id)) continue;
-      const value = Math.min(pool.max, pool.value + amounts.get(pool.id));
-      if (value > 0) restoresQuantity = true;
-      if (value === pool.value) continue;
-      pool.value = value;
-      changed.push(pool);
-    }
-    const changes = poolUpdates(item, changed);
-    if (item.system.quantity === 0 && restoresQuantity) changes["system.quantity"] = 1;
-    if (Object.keys(changes).length) await updateUsable(item, changes);
+    await writePools(item, async () => {
+      if (!item.persisted || !item.isOwner || !MANAGED(item)) return;
+      const changed = [];
+      let restoresQuantity = false;
+      for (const pool of rechargeablePools(item, criteria)) {
+        if (!amounts.has(pool.id)) continue;
+        const value = Math.min(pool.max, pool.value + amounts.get(pool.id));
+        if (value > 0) restoresQuantity = true;
+        if (value === pool.value) continue;
+        pool.value = value;
+        changed.push(pool);
+      }
+      const changes = poolUpdates(item, changed);
+      if (item.system.quantity === 0 && restoresQuantity) changes["system.quantity"] = 1;
+      if (Object.keys(changes).length) await updateUsable(item, changes);
+    });
   } finally {
     recharging.delete(item);
   }
