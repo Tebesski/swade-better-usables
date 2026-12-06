@@ -143,11 +143,17 @@ export function installChat() {
       renderNotes(message, html.querySelector(".message-content") ?? html, notes).catch(error => console.error(MODULE_ID, error));
     }
     if (showFlags && !html.querySelector(".sbe-chat-roll-flags")) {
-      import("../../swade-better-effects/scripts/chat-flags.mjs").then(({ renderChatFlags }) => {
-        if (html.querySelector(".sbe-chat-roll-flags")) return;
-        const context = effectsAPI().getRollContext(message);
-        renderChatFlags(message, html, { ...context, roll: effectsAPI().normalizeFlags([...context.roll, ...(tags ?? [])]) });
-      }).catch(error => console.error(MODULE_ID, error));
+      const effects = effectsAPI();
+      if (effects?.renderChatFlags) {
+        // Let Better Effects render its own flags first.
+        queueMicrotask(() => {
+          if (html.querySelector(".sbe-chat-roll-flags")) return;
+          try {
+            const context = effects.getRollContext(message);
+            effects.renderChatFlags(message, html, { ...context, roll: effects.normalizeFlags([...context.roll, ...(tags ?? [])]) });
+          } catch (error) { console.error(MODULE_ID, error); }
+        });
+      }
     }
 
     if (!request) return;
