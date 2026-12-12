@@ -21,7 +21,6 @@ export function macroOptionResolver() {
 
 export async function executeMacro(uuid, item, use, charges, target) {
   const macro = await resolveMacro(uuid);
-  if (!macro.canExecute) throw new Error(loc("SBC.MacroPermission"));
   const actor = item.actor ?? null;
   const targetToken = target?.documentName === "Token" ? target : null;
   const targetItem = target?.documentName === "Item" ? target : null;
