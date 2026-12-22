@@ -8,6 +8,15 @@ const WILDCARD_CACHE_MS = 10_000;
 const rulesKey = `${MODULE_ID}.${SOUND_RULES}`;
 const legacyRulesKey = `${LEGACY_ID}.${SOUND_RULES}`;
 let cachedRules;
+const soundEngine = () => game.modules?.get("swade-sound-engine")?.api;
+
+function preloadRules() {
+  soundEngine()?.preload?.(soundRules().map(({path, matches}) => ({path, files: matches})));
+}
+
+export function preloadUsableSound(sound) {
+  if (sound) soundEngine()?.preload?.([{path: sound.path, files: sound.matches}]);
+}
 
 export function soundRules() {
   if (cachedRules) return cachedRules;
@@ -19,8 +28,11 @@ export function soundRules() {
 }
 
 export function watchSoundRules() {
+  Hooks.once("ready", preloadRules);
   for (const action of ["create", "update", "delete"]) Hooks.on(`${action}Setting`, setting => {
-    if (setting.key === rulesKey || setting.key === legacyRulesKey) cachedRules = undefined;
+    if (setting.key !== rulesKey && setting.key !== legacyRulesKey) return;
+    cachedRules = undefined;
+    if (game.ready) preloadRules();
   });
 }
 
@@ -31,6 +43,11 @@ export function pickerPath(path) {
 
 async function browseMatchingFiles(path) {
   const Picker = CONFIG.ux.FilePicker;
+  const forge = globalThis.ForgeVTT?.ASSETS_LIBRARY_URL_PREFIX;
+  if (forge && path.startsWith(forge)) {
+    const {files} = await Picker.browse("forgevtt", path, {wildcard: true, extensions: [".ogg", ".mp3", ".wav", ".flac", ".webm", ".m4a", ".aac", ".opus"]});
+    return files ?? [];
+  }
   const picker = new Picker({ type: "audio", current: path });
   const { activeSource, extensions } = picker;
   const { bucket } = picker.sources[activeSource];
@@ -41,18 +58,22 @@ async function browseMatchingFiles(path) {
 
 function matchingFiles(path, refresh = false) {
   const cached = wildcardMatches.get(path);
-  if (cached && (!refresh || !cached.expiry)) return cached.promise;
-  if (cached?.expiry) clearTimeout(cached.expiry);
+  if (cached && (cached.expires === Infinity || (!refresh && Date.now() < cached.expires))) return cached.promise;
+  if (!cached && wildcardMatches.size >= 64) wildcardMatches.delete(wildcardMatches.keys().next().value);
 
-  const entry = { expiry: null };
-  entry.promise = browseMatchingFiles(path).then(files => {
-    if (files.length) entry.expiry = setTimeout(() => wildcardMatches.delete(path), WILDCARD_CACHE_MS);
-    else wildcardMatches.delete(path);
+  const entry = {expires: Infinity};
+  let timer;
+  const timeout = new Promise(resolve => { timer = setTimeout(() => resolve([]), 12000); });
+  const shared = soundEngine()?.resolveFiles;
+  const lookup = shared ? shared(path, {refresh}) : browseMatchingFiles(path);
+  entry.promise = Promise.race([lookup, timeout]).then(files => {
+    entry.files = files;
+    entry.expires = Date.now() + WILDCARD_CACHE_MS;
     return files;
   }, error => {
-    wildcardMatches.delete(path);
+    if (wildcardMatches.get(path) === entry) wildcardMatches.delete(path);
     throw error;
-  });
+  }).finally(() => clearTimeout(timer));
   wildcardMatches.set(path, entry);
   return entry.promise;
 }
@@ -100,15 +121,24 @@ export async function setSound(item, path) {
 }
 
 export async function playSound({ path, matches }) {
-  let src = path;
-  if (path.includes("*")) {
-    // Regular players can play known paths even when they cannot browse server files.
-    const files = game.user.can("FILES_BROWSE") ? await matchingFiles(path).catch(error => {
-      if (matches?.length) return matches;
-      throw error;
-    }) : matches;
-    if (!Array.isArray(files) || !files.length) throw new Error(game.i18n.format("SBC.NoMatchingAudio", { path }));
-    src = files[Math.floor(Math.random() * files.length)];
+  const cues = soundEngine();
+  const play = src => foundry.audio.AudioHelper.play({src, autoplay: true, channel: "interface"}, true);
+  if (!path.includes("*")) return cues?.play ? cues.play(path, {broadcast: true}) : play(path);
+
+  const canBrowse = game.user.can("FILES_BROWSE");
+  const known = Array.isArray(matches) && matches.length ? matches : undefined;
+  const current = wildcardMatches.get(path)?.files;
+  // A saved snapshot is immediately usable by players with or without file browsing permission.
+  const refresh = canBrowse ? matchingFiles(path) : undefined;
+  if (known) {
+    const files = current?.length ? current : known;
+    void refresh?.then(fresh => cues?.preload?.([{path, files: fresh}])).catch(() => {});
+    return cues?.play ? cues.play(path, {files, broadcast: true}) : play(files[Math.floor(Math.random() * files.length)]);
   }
-  return foundry.audio.AudioHelper.play({ src, autoplay: true, channel: "interface" }, true);
+  const select = files => {
+    if (!files?.length) throw new Error(game.i18n.format("SBC.NoMatchingAudio", {path}));
+    return files[Math.floor(Math.random() * files.length)];
+  };
+  const prepared = refresh ? refresh.then(select) : Promise.resolve().then(() => select());
+  return cues?.play ? cues.play(path, {prepared, broadcast: true}) : play(await prepared);
 }

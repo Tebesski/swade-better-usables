@@ -2,7 +2,7 @@ import { BEHAVIOURS, isCoating, loc, updateUsable, useBehaviours } from "./data.
 import { MANAGED, chargeUpdates, writePools } from "./pools.mjs";
 import { cleanNote, postMessage, postRequest, postRoll } from "./chat.mjs";
 import { applyEffects, chooseActivation, usableEffects } from "./recipients.mjs";
-import { playSound, soundForItem } from "./sound.mjs";
+import { playSound, preloadUsableSound, soundForItem } from "./sound.mjs";
 import { canCoat, coatingTargets } from "./coatings.mjs";
 import { executeMacro } from "./macros.mjs";
 
@@ -110,6 +110,7 @@ export function installConsumption() {
     if ((!item.isOwner || (amount != null && (!Number.isFinite(amount) || amount <= 0))) || inUse.has(item)) return;
     inUse.add(item);
     try {
+      preloadUsableSound(sound);
       let coatingTarget, items;
       if (coating) {
         const uuid = args[0]?.coatingTarget;
