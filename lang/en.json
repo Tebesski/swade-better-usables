@@ -60,6 +60,7 @@
       "InvalidTN": "Enter a valid, finite target number or a deterministic formula.",
       "InvalidActingActor": "You need ownership of the actor who used this consumable.",
       "Penalty": "Request Penalty",
+      "RequestModifier": "Request Modifier",
       "Formula": "Dice formula",
       "InvalidFormula": "Enter a valid dice formula.",
       "Flags": "Flags",

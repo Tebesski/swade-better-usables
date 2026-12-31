@@ -90,12 +90,13 @@ async function rollRequest(message, request) {
   const actor = uuid && await foundry.utils.fromUuid(uuid);
   if (!actor?.isOwner) throw new Error(loc("SBC.InvalidActingActor"));
   const title = sbsI18n("swade-better-usables.UI.TN_40a8723f1a", {p0: (request.name), p1: (request.targetNumber)});
+  const modifier = (request.modifier ?? 0) + (request.penalty ?? 0);
   const options = {
     title,
     flavour: foundry.utils.escapeHTML(title),
     effectFlags: [...request.flags],
     sbeRequest: { ...request, messageUuid: message.uuid, whisper: [game.user.id] },
-    additionalMods: request.penalty ? [{ label: loc("SBC.Penalty"), value: request.penalty }] : []
+    additionalMods: modifier ? [{ label: loc("SBC.RequestModifier"), value: modifier }] : []
   };
 
   if (request.kind === "attribute") return actor.rollAttribute(request.trait, options);
